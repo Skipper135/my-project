@@ -1,0 +1,145 @@
+name: Build & Release APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag wydania (opcjonalny, np. v1.0.0; domyślnie z versionName)'
+        required: false
+  push:
+    branches:
+      - main
+    paths:
+      - 'app/**'
+      - 'gradle/**'
+      - 'build.gradle.kts'
+      - 'settings.gradle.kts'
+      - 'gradle.properties'
+      - '.github/workflows/release.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-release-apk
+  cancel-in-progress: true
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'gradle'
+
+      - name: Make gradlew executable
+        run: chmod +x ./gradlew
+
+      - name: Run unit tests and build release APK
+        run: ./gradlew testDebugUnitTest assembleRelease --no-daemon
+
+      - name: Determine release version and tag
+        id: meta
+        run: |
+          VERSION_NAME=$(sed -n 's/.*versionName[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n 1)
+          if [ -z "$VERSION_NAME" ]; then
+            VERSION_NAME="1.0.0"
+          fi
+          INPUT_TAG=$(printf '%s' "${{ inputs.tag }}" | tr -d '[:space:]')
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="v${VERSION_NAME}"
+          fi
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "apk_name=FakturyDN-${TAG}.apk" >> "$GITHUB_OUTPUT"
+
+      - name: Align and sign APK
+        id: sign
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          ANDROID_HOME_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME_DIR"/build-tools/* | sort -V | tail -n 1)
+          UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          ALIGNED_APK="$RUNNER_TEMP/aligned.apk"
+          SIGNED_APK="$RUNNER_TEMP/${{ steps.meta.outputs.apk_name }}"
+
+          "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            KEYSTORE_FILE="$RUNNER_TEMP/release.keystore"
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "$KEYSTORE_FILE"
+            "$BUILD_TOOLS_DIR/apksigner" sign \
+              --ks "$KEYSTORE_FILE" \
+              --ks-pass "env:KEYSTORE_PASS" \
+              --ks-key-alias "$KEY_ALIAS" \
+              --key-pass "env:KEY_PASS" \
+              --out "$SIGNED_APK" \
+              "$ALIGNED_APK"
+            echo "signing_mode=release" >> "$GITHUB_OUTPUT"
+          else
+            KEYSTORE_FILE="$RUNNER_TEMP/debug.keystore"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_FILE" \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
+            "$BUILD_TOOLS_DIR/apksigner" sign \
+              --ks "$KEYSTORE_FILE" \
+              --ks-pass pass:android \
+              --ks-key-alias androiddebugkey \
+              --key-pass pass:android \
+              --out "$SIGNED_APK" \
+              "$ALIGNED_APK"
+            echo "signing_mode=debug" >> "$GITHUB_OUTPUT"
+          fi
+
+          "$BUILD_TOOLS_DIR/apksigner" verify "$SIGNED_APK"
+          echo "apk_path=$SIGNED_APK" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          APK_PATH="${{ steps.sign.outputs.apk_path }}"
+          SIGNING_MODE="${{ steps.sign.outputs.signing_mode }}"
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+
+          if [ "$SIGNING_MODE" = "release" ]; then
+            SIGN_NOTE="Podpisano własnym kluczem release."
+          else
+            SIGN_NOTE="Podpisano tymczasowym kluczem testowym (gotowe do bezpośredniej instalacji na Androidzie; przy aktualizacji bez własnego klucza może być wymagane odinstalowanie poprzedniej wersji)."
+          fi
+
+          printf '%s\n' \
+            "Automatyczne wydanie aplikacji **Faktury DN** (${TAG})." \
+            "" \
+            "- Plik do pobrania i instalacji na Androidzie: \`$(basename "$APK_PATH")\`" \
+            "- ${SIGN_NOTE}" \
+            "- Zbudowano z commita \`${GITHUB_SHA}\` po przejściu testów jednostkowych (\`testDebugUnitTest\`)." \
+            > "$NOTES_FILE"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_PATH" --clobber
+            gh release edit "$TAG" --title "Faktury DN $TAG" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$TAG" "$APK_PATH" \
+              --target "$GITHUB_SHA" \
+              --title "Faktury DN $TAG" \
+              --notes-file "$NOTES_FILE"
+          fi
